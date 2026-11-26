@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { db as prisma } from "@/lib/db";
 import { SignJWT } from "jose";
 import mobileAdmin, { mobileAdminApp } from "@/lib/firebaseAdminMobile";
+import { randomUUID } from "crypto";
 
 function getJwtSecret() {
     const secret = process.env.JWT_SECRET;
@@ -10,14 +11,18 @@ function getJwtSecret() {
 }
 
 export async function POST(req: NextRequest) {
+    const requestId = randomUUID();
+    let failureStage = "request";
     try {
-        console.log("Identity Mobile OTP request received");
+        console.info("Identity Mobile OTP request received", { requestId });
 
         if (!mobileAdminApp) {
-            console.error("Mobile Firebase Admin not initialized (missing credentials)");
+            console.error("Mobile Firebase Admin not initialized (missing credentials)", { requestId, failureStage: "firebase_admin_config" });
             return NextResponse.json({ 
-                error: "Server configuration for Mobile Auth is incomplete. Please provide MOBILE_FIREBASE_* credentials in .env" 
-            }, { status: 500 });
+                error: "Server configuration for Mobile Auth is incomplete",
+                code: "MOBILE_FIREBASE_NOT_CONFIGURED",
+                requestId,
+            }, { status: 500, headers: { "x-request-id": requestId } });
         }
         
         const body = await req.json().catch(() => null);
@@ -33,6 +38,7 @@ export async function POST(req: NextRequest) {
         }
 
         // Verify Firebase ID Token using mobile auth project
+        failureStage = "firebase_token_verification";
         const decodedToken = await mobileAdmin.auth().verifyIdToken(idToken);
         const phoneNumber = decodedToken.phone_number;
 
@@ -41,6 +47,7 @@ export async function POST(req: NextRequest) {
         }
 
         // Find user by phone number
+        failureStage = "database_user_lookup";
         let user = await prisma.user.findFirst({
             where: {
                 phone: phoneNumber,
@@ -77,6 +84,7 @@ export async function POST(req: NextRequest) {
         }
 
         // Create auth log
+        failureStage = "database_auth_log";
         await prisma.authLog.create({
             data: {
                 userId: user.id,
@@ -86,6 +94,7 @@ export async function POST(req: NextRequest) {
         });
 
         // Generate JWT
+        failureStage = "jwt_signing";
         const token = await new SignJWT({
             userId: user.id,
             email: user.email,
@@ -126,9 +135,22 @@ export async function POST(req: NextRequest) {
             maxAge: 60 * 60 * 24, // 24 hours
         });
 
+        response.headers.set("x-request-id", requestId);
+
         return response;
     } catch (error: any) {
-        console.error("Identity Verification Error:", error);
-        return NextResponse.json({ error: error.message || "Internal server error" }, { status: 500 });
+        const firebaseCode = typeof error?.code === "string" ? error.code : undefined;
+        const isInvalidToken = firebaseCode === "auth/argument-error" || firebaseCode === "auth/id-token-expired" || firebaseCode === "auth/invalid-id-token";
+        console.error("Identity Verification Error", {
+            requestId,
+            failureStage,
+            code: firebaseCode ?? error?.name ?? "unknown",
+            message: error?.message ?? "unknown",
+        });
+        return NextResponse.json({
+            error: isInvalidToken ? "Firebase phone verification token is invalid or expired" : "Unable to complete mobile sign-in",
+            code: isInvalidToken ? "INVALID_FIREBASE_ID_TOKEN" : "MOBILE_SIGN_IN_FAILED",
+            requestId,
+        }, { status: isInvalidToken ? 401 : 500, headers: { "x-request-id": requestId } });
     }
 }
