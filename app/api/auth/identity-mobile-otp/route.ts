@@ -3,6 +3,7 @@ import { db as prisma } from "@/lib/db";
 import { SignJWT } from "jose";
 import mobileAdmin, { mobileAdminApp } from "@/lib/firebaseAdminMobile";
 import { randomUUID } from "crypto";
+import { findUserByMobile } from "@/lib/mobile-account-lookup";
 
 function getJwtSecret() {
     const secret = process.env.JWT_SECRET;
@@ -48,32 +49,7 @@ export async function POST(req: NextRequest) {
 
         // Find user by phone number
         failureStage = "database_user_lookup";
-        let user = await prisma.user.findFirst({
-            where: {
-                phone: phoneNumber,
-                role: role.toUpperCase(),
-            },
-        });
-
-        if (!user) {
-            const trimmedPhone = phoneNumber.startsWith('+') ? phoneNumber.substring(1) : phoneNumber;
-            user = await prisma.user.findFirst({
-                where: {
-                    phone: trimmedPhone,
-                    role: role.toUpperCase(),
-                },
-            });
-        }
-
-        if (!user && phoneNumber.startsWith('+91')) {
-            const purePhone = phoneNumber.substring(3);
-            user = await prisma.user.findFirst({
-                where: {
-                    phone: purePhone,
-                    role: role.toUpperCase(),
-                },
-            });
-        }
+        const user = await findUserByMobile(phoneNumber, role);
 
         if (!user) {
             return NextResponse.json({ error: "User not found or role mismatch" }, { status: 404 });
