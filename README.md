@@ -55,6 +55,8 @@ Unpaid pending appointments are eligible for cleanup after 30 minutes. Doctor pa
 
    This includes the shared sign-in rate-limit table used by `/api/auth/login`.
 
+   Vercel builds run `prisma migrate deploy` automatically before `next build` through the `vercel-build` script. Ensure `DATABASE_URL` is available in the Vercel build environment.
+
 4. Start the development server:
 
    ```bash

@@ -21,7 +21,7 @@ function isFirebaseUnavailable(error) {
 
 function isDatabaseUnavailable(error) {
   const code = typeof error?.code === "string" ? error.code : "";
-  return ["P1001", "P1002", "P1003", "P1008", "P1017", "P2021"].includes(code) || ["ETIMEDOUT", "ECONNRESET", "ECONNREFUSED"].includes(code);
+  return ["P1001", "P1002", "P1003", "P1008", "P1017", "P2010", "P2021"].includes(code) || ["ETIMEDOUT", "ECONNRESET", "ECONNREFUSED"].includes(code);
 }
 
 export async function POST(req) {
@@ -184,7 +184,10 @@ export async function POST(req) {
     });
   } catch (error) {
     const code = typeof error?.code === "string" ? error.code : "";
-    console.error("Login request failed", { name: error instanceof Error ? error.name : "UnknownError", code });
+    const databaseCode = error && typeof error === "object" && error.meta && typeof error.meta.code === "string"
+      ? error.meta.code
+      : undefined;
+    console.error("Login request failed", { name: error instanceof Error ? error.name : "UnknownError", code, databaseCode });
     if (isFirebaseUnavailable(error)) {
       return failure(502, "Authentication service unavailable", "AUTH_SERVICE_UNAVAILABLE", { "Retry-After": "30" });
     }
