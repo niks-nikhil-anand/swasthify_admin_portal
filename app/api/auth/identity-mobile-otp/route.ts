@@ -3,7 +3,7 @@ import { db as prisma } from "@/lib/db";
 import { SignJWT } from "jose";
 import mobileAdmin, { mobileAdminApp } from "@/lib/firebaseAdminMobile";
 import { randomUUID } from "crypto";
-import { findUserByMobile } from "@/lib/mobile-account-lookup";
+import { findUserForMobileSignIn } from "@/lib/mobile-account-lookup";
 
 function getJwtSecret() {
     const secret = process.env.JWT_SECRET;
@@ -49,7 +49,7 @@ export async function POST(req: NextRequest) {
 
         // Find user by phone number
         failureStage = "database_user_lookup";
-        const user = await findUserByMobile(phoneNumber, role);
+        const user = await findUserForMobileSignIn(phoneNumber, role);
 
         if (!user) {
             return NextResponse.json({ error: "User not found or role mismatch" }, { status: 404 });
