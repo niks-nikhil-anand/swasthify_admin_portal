@@ -17,7 +17,7 @@ Swasthify is a healthcare marketplace and operations platform serving patients, 
 3. Patients pay through Razorpay. The server verifies the payment signature before confirming the booking.
 4. Doctors and labs manage their profiles and offerings in their portals. Administrators review providers and oversee platform operations.
 
-Unpaid pending appointments are eligible for cleanup after 30 minutes. Doctor package renewals are processed by a daily worker.
+Unpaid pending appointments are eligible for cleanup after 30 minutes. Doctor package renewals and authentication rate-limit counter cleanup are processed by daily workers.
 
 ## Technology
 
@@ -52,6 +52,8 @@ Unpaid pending appointments are eligible for cleanup after 30 minutes. Doctor pa
    ```bash
    npx prisma migrate deploy
    ```
+
+   This includes the shared sign-in rate-limit table used by `/api/auth/login`.
 
 4. Start the development server:
 
@@ -100,8 +102,9 @@ Configure the deployment scheduler to call:
 
 - `/api/worker/cleanup-appointments` for unpaid pending appointment cleanup.
 - `/api/worker/doctor-package-renewals` daily at 02:00 UTC for package renewals.
+- `/api/worker/cleanup-auth-rate-limits` daily at 02:17 UTC to remove expired sign-in rate-limit counters.
 
-When `CRON_SECRET` is set, send `Authorization: Bearer <CRON_SECRET>` with worker requests.
+Set `CRON_SECRET` in production and send `Authorization: Bearer <CRON_SECRET>` with worker requests. The auth rate-limit cleanup worker requires this secret.
 
 ## Project structure
 

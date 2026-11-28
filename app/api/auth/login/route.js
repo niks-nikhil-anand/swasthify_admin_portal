@@ -5,193 +5,172 @@ import { SignJWT } from "jose";
 import { cookies } from "next/headers";
 import { logAuthEvent } from "@/lib/auth-tracking";
 import { admin } from "@/lib/firebase-admin";
+import { checkLoginRateLimit, clearLoginRateLimit, recordFailedLogin } from "@/lib/auth-rate-limit";
 
-const JWT_SECRET = process.env.JWT_SECRET || "your-secret-key"; // Replace with process.env in production
+const JWT_SECRET = process.env.JWT_SECRET;
+const SUPPORTED_ROLES = new Set(["SUPER_ADMIN", "ADMIN", "DOCTOR", "PATIENT", "LAB", "PHARMACY"]);
+
+function failure(status, error, code, headers = {}) {
+  return NextResponse.json({ error, code }, { status, headers });
+}
+
+function isFirebaseUnavailable(error) {
+  const code = typeof error?.code === "string" ? error.code : "";
+  return code === "auth/internal-error" || code === "auth/network-request-failed" || code === "app/network-error" || code === "app/network-timeout";
+}
+
+function isDatabaseUnavailable(error) {
+  const code = typeof error?.code === "string" ? error.code : "";
+  return ["P1001", "P1002", "P1003", "P1008", "P1017", "P2021"].includes(code) || ["ETIMEDOUT", "ECONNRESET", "ECONNREFUSED"].includes(code);
+}
 
 export async function POST(req) {
+  if (!JWT_SECRET) {
+    return failure(503, "Please try again later", "SERVICE_UNAVAILABLE", { "Retry-After": "30" });
+  }
+
+  let body;
+
   try {
-    const body = await req.json();
-    const { email, mobile, password, role, otp } = body;
+    body = await req.json();
+  } catch {
+    return failure(400, "Invalid request parameters", "INVALID_REQUEST");
+  }
 
-    console.log("Login request received:", { email, mobile, role, hasOtp: !!otp });
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return failure(400, "Invalid request parameters", "INVALID_REQUEST");
+  }
 
-    // 1. Basic Validation
-    // Require email/mobile AND role. Also require EITHER password OR otp.
-    if ((!email && !mobile) || (!password && !otp) || !role) {
-      console.log("Login failed: Missing required fields");
-      return NextResponse.json(
-        { error: "Missing required fields" },
-        { status: 400 }
-      );
+  const inputFields = ["email", "mobile", "password", "otp", "firebaseToken", "role"];
+  if (inputFields.some((field) => body[field] !== undefined && typeof body[field] !== "string")) {
+    return failure(400, "Invalid request parameters", "INVALID_REQUEST");
+  }
+
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  const mobile = typeof body.mobile === "string" ? body.mobile.trim() : "";
+  const password = typeof body.password === "string" ? body.password : "";
+  const otp = typeof body.otp === "string" ? body.otp.trim() : "";
+  const firebaseToken = typeof body.firebaseToken === "string" ? body.firebaseToken : "";
+  const role = typeof body.role === "string" ? body.role.trim().toUpperCase() : "";
+  const normalizedRole = role === "SUPERADMIN" ? "SUPER_ADMIN" : role;
+  const providedIdentifiers = Number(Boolean(email)) + Number(Boolean(mobile));
+  const providedCredentials = Number(Boolean(password)) + Number(Boolean(otp)) + Number(Boolean(firebaseToken));
+
+  if (providedIdentifiers !== 1 || providedCredentials !== 1 || !normalizedRole) {
+    return failure(400, "Invalid request parameters", "INVALID_REQUEST");
+  }
+
+  if (!SUPPORTED_ROLES.has(normalizedRole)) {
+    return failure(422, "Please check your input", "VALIDATION_ERROR");
+  }
+
+  if ((email && (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254)) ||
+      (mobile && !/^\+?[0-9]{7,15}$/.test(mobile)) ||
+      (password && password.length > 1024) ||
+      (otp && otp.length > 32) ||
+      (firebaseToken && firebaseToken.length > 8192)) {
+    return failure(422, "Please check your input", "VALIDATION_ERROR");
+  }
+
+  if ((firebaseToken && !mobile) || (!firebaseToken && !email)) {
+    return failure(400, "Invalid request parameters", "INVALID_REQUEST");
+  }
+
+  try {
+    const forwardedFor = req.headers.get("x-forwarded-for") || "";
+    const clientIp = req.headers.get("x-real-ip") || forwardedFor.split(",")[0].trim() || "unknown";
+    const rateLimit = await checkLoginRateLimit({ identifier: email || mobile, ip: clientIp });
+    if (rateLimit.limited) {
+      return failure(429, "Too many login attempts", "RATE_LIMITED", { "Retry-After": String(rateLimit.retryAfter) });
     }
 
-    // 2. Find User
-    let user;
-    if (email) {
-      user = await db.user.findUnique({
-        where: { email },
-      });
-    } else if (mobile) {
-      user = await db.user.findUnique({
-        where: { phone: mobile },
-      });
-    }
+    const rejectCredentials = async () => {
+      await recordFailedLogin(rateLimit);
+      return failure(401, "Invalid email or password", "INVALID_CREDENTIALS");
+    };
 
+    const user = await db.user.findUnique({
+      where: email ? { email } : { phone: mobile },
+    });
+
+    // Do not reveal whether an account exists.
     if (!user) {
-      console.log("Login failed: User not found");
-      return NextResponse.json(
-        { error: "Invalid credentials" },
-        { status: 401 }
-      );
+      return rejectCredentials();
     }
 
-    // 2.1 Check Status
     if (user.status !== "ACTIVE") {
-      console.log(`Login failed: User status is ${user.status}`);
-      return NextResponse.json(
-        { error: "Your account is not active. Please contact support." },
-        { status: 403 }
-      );
+      return failure(403, "Your account has been disabled", "ACCOUNT_DISABLED");
     }
 
-    // 3. Verify Credentials (Password, custom OTP, OR FIREBASE)
-    if (body.firebaseToken) {
-      // --- FIREBASE VERIFICATION MODE ---
+    if (firebaseToken) {
+      let decodedToken;
       try {
-        const decodedToken = await admin.auth().verifyIdToken(body.firebaseToken);
-        const verifiedPhone = decodedToken.phone_number;
-        
-        if (!verifiedPhone.includes(mobile)) {
-          console.log(`Login failed: Firebase Phone mismatch. Expected ${mobile}, got ${verifiedPhone}`);
-          return NextResponse.json(
-            { error: "Phone number mismatch between device and Firebase verification" },
-            { status: 401 }
-          );
-        }
-        
-        console.log("Firebase SMS Verification Successful for:", verifiedPhone);
+        decodedToken = await admin.auth().verifyIdToken(firebaseToken);
       } catch (error) {
-        console.log("Login failed: Invalid Firebase Token:", error);
-        return NextResponse.json(
-          { error: "Invalid Firebase Authorization Token" },
-          { status: 401 }
-        );
+        if (isFirebaseUnavailable(error)) {
+          return failure(502, "Authentication service unavailable", "AUTH_SERVICE_UNAVAILABLE", { "Retry-After": "30" });
+        }
+        return rejectCredentials();
       }
 
-    } else if (body.otp) {
-      // --- LEGACY OTP VERIFICATION MODE ---
-      if (!user.loginOtp || !user.otpExpiry) {
-        return NextResponse.json(
-          { error: "Invalid or expired OTP" },
-          { status: 401 }
-        );
+      const verifiedPhone = decodedToken.phone_number;
+      const normalizedVerifiedPhone = typeof verifiedPhone === "string" ? verifiedPhone.replace(/\D/g, "") : "";
+      const normalizedRequestedPhone = mobile.replace(/\D/g, "");
+      if (!normalizedVerifiedPhone || !normalizedVerifiedPhone.endsWith(normalizedRequestedPhone)) {
+        return rejectCredentials();
+      }
+    } else if (otp) {
+      if (!user.loginOtp || !user.otpExpiry || new Date() > user.otpExpiry) {
+        return rejectCredentials();
       }
 
-      if (new Date() > user.otpExpiry) {
-        return NextResponse.json(
-          { error: "OTP has expired" },
-          { status: 401 }
-        );
-      }
-
-      const isOtpValid = await bcrypt.compare(body.otp, user.loginOtp);
-
+      const isOtpValid = await bcrypt.compare(otp, user.loginOtp);
       if (!isOtpValid) {
-        return NextResponse.json(
-          { error: "Invalid OTP" },
-          { status: 401 }
-        );
+        return rejectCredentials();
       }
 
-      // Clear OTP after successful use
       await db.user.update({
         where: { id: user.id },
-        data: { loginOtp: null, otpExpiry: null }
+        data: { loginOtp: null, otpExpiry: null },
       });
-
     } else {
-      // --- Password Verification Mode ---
-      if (!user.password) {
-        console.log("Login failed: User has no password set");
-        return NextResponse.json(
-          { error: "Invalid credentials" },
-          { status: 401 }
-        );
-      }
-
-      const isPasswordValid = await bcrypt.compare(password, user.password);
-
-      if (!isPasswordValid) {
-        console.log("Login failed: Invalid password");
-        return NextResponse.json(
-          { error: "Invalid credentials" },
-          { status: 401 }
-        );
+      if (!user.password || !(await bcrypt.compare(password, user.password))) {
+        return rejectCredentials();
       }
     }
 
-    // 4. Check Role Match (Normalization)
-    // Map input role to Prisma Enum if necessary, or just compare string case-insensitively
-    // Prisma Roles: SUPER_ADMIN, ADMIN, DOCTOR, PATIENT, LAB, PHARMACY
-
-    // Normalize input role to upper case for comparison
-    const inputRoleUpper = role.toUpperCase();
-    // Normalize DB role
-    const dbRoleUpper = user.role.toUpperCase();
-
-    // Mapping user-friendly terms to DB roles if needed
-    // e.g. "superAdmin" -> "SUPER_ADMIN"
-    let normalizedInputRole = inputRoleUpper;
-    if (inputRoleUpper === "SUPERADMIN") normalizedInputRole = "SUPER_ADMIN";
-
-    console.log(`Role Check: Input=${role} (Normalized=${normalizedInputRole}), DB=${user.role} (Normalized=${dbRoleUpper})`);
-
-    if (dbRoleUpper !== normalizedInputRole) {
-      console.log("Login failed: Role mismatch");
-      return NextResponse.json(
-        { error: "Unauthorized for this role" },
-        { status: 403 }
-      );
+    if (user.role !== normalizedRole) {
+      return failure(403, "Unauthorized for this role", "ROLE_FORBIDDEN");
     }
 
-    // 5. Generate JWT
     const secret = new TextEncoder().encode(JWT_SECRET);
     const token = await new SignJWT({
       userId: user.id,
       role: user.role,
-      email: user.email
+      email: user.email,
     })
       .setProtectedHeader({ alg: "HS256" })
       .setIssuedAt()
       .setExpirationTime("24h")
       .sign(secret);
 
-    // 6. Set Cookie
-    let cookieName = "token"; // Default
-    if (normalizedInputRole === "SUPER_ADMIN") {
-      cookieName = "SUPER_ADMIN";
-    } else if (normalizedInputRole === "PATIENT") {
-      cookieName = "PATIENT";
-    } else if (normalizedInputRole === "DOCTOR") {
-      cookieName = "DOCTOR";
-    } else if (normalizedInputRole === "LAB") {
-      cookieName = "LAB";
-    }
-
-    console.log(`Setting cookie: ${cookieName}`);
-
-    // Log sign-in event
-    await logAuthEvent(user.id, "SIGN_IN");
-
+    const cookieName = normalizedRole === "SUPER_ADMIN" ? "SUPER_ADMIN" : normalizedRole === "PATIENT" ? "PATIENT" : normalizedRole === "DOCTOR" ? "DOCTOR" : normalizedRole === "LAB" ? "LAB" : "token";
     const cookieStore = await cookies();
     cookieStore.set(cookieName, token, {
       httpOnly: true,
       secure: process.env.NODE_ENV === "production",
-      maxAge: 60 * 60 * 24, // 1 day
+      sameSite: "lax",
+      maxAge: 60 * 60 * 24,
       path: "/",
     });
 
-    console.log("Login successful found user:", user.email);
+    // Auth-event tracking is best-effort and must not fail sign-in.
+    await logAuthEvent(user.id, "SIGN_IN");
+    try {
+      await clearLoginRateLimit({ identifier: email || mobile });
+    } catch {
+      // Counter cleanup is best-effort; the current window will expire naturally.
+    }
 
     return NextResponse.json({
       message: "Login successful",
@@ -201,14 +180,17 @@ export async function POST(req) {
         email: user.email,
         role: user.role,
       },
-      token: token
+      token,
     });
-
   } catch (error) {
-    console.error("Login error:", error);
-    return NextResponse.json(
-      { error: "Internal server error" },
-      { status: 500 }
-    );
+    const code = typeof error?.code === "string" ? error.code : "";
+    console.error("Login request failed", { name: error instanceof Error ? error.name : "UnknownError", code });
+    if (isFirebaseUnavailable(error)) {
+      return failure(502, "Authentication service unavailable", "AUTH_SERVICE_UNAVAILABLE", { "Retry-After": "30" });
+    }
+    if (isDatabaseUnavailable(error)) {
+      return failure(503, "Please try again later", "SERVICE_UNAVAILABLE", { "Retry-After": "30" });
+    }
+    return failure(500, "Something went wrong", "INTERNAL_ERROR");
   }
 }

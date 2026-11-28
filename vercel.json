@@ -4,6 +4,10 @@
     {
       "path": "/api/worker/doctor-package-renewals",
       "schedule": "0 2 * * *"
+    },
+    {
+      "path": "/api/worker/cleanup-auth-rate-limits",
+      "schedule": "17 2 * * *"
     }
   ]
 }

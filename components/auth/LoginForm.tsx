@@ -3,11 +3,12 @@
 import * as React from "react"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
-import { Eye, EyeOff, Loader2, Smartphone, Mail, KeyRound } from "lucide-react"
+import { AlertCircle, Eye, EyeOff, Loader2, Smartphone, Mail, KeyRound } from "lucide-react"
 import { toast } from "sonner"
 import { RecaptchaVerifier, signInWithPhoneNumber, type ConfirmationResult } from "firebase/auth"
 
-import { auth, identityAuth } from "@/lib/firebase"
+import { identityAuth } from "@/lib/firebase"
+import { fetchWithTimeout, formatRetryDuration, getAuthErrorMessage, parseRetryAfter, readAuthApiErrorBody } from "@/lib/auth-error-utils.mjs"
 
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
@@ -25,7 +26,11 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
     const [isLoading, setIsLoading] = React.useState<boolean>(false)
     const [loginMethod, setLoginMethod] = React.useState<"email" | "mobile">("email")
     const [showPassword, setShowPassword] = React.useState(false)
-    const [loginStatus, setLoginStatus] = React.useState<string | null>(null)
+    const [formError, setFormError] = React.useState<string | null>(null)
+    const [fieldErrors, setFieldErrors] = React.useState<{ email?: string; password?: string; otp?: string }>({})
+    const [rateLimitRemaining, setRateLimitRemaining] = React.useState(0)
+    const submitLockRef = React.useRef(false)
+    const rateLimitWasActiveRef = React.useRef(false)
     const recaptchaVerifierRef = React.useRef<RecaptchaVerifier | null>(null);
 
     const getDashboardRedirect = (userRole: string) => {
@@ -75,6 +80,20 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
         }
     }, [isOtpSent, mobileTimeLeft, isEmailOtpSent, emailTimeLeft])
 
+    React.useEffect(() => {
+        if (rateLimitRemaining <= 0) {
+            if (rateLimitWasActiveRef.current) {
+                setFormError((current) => current?.startsWith("Too many failed login attempts") ? "Too many failed login attempts. Please try again." : current)
+                rateLimitWasActiveRef.current = false
+            }
+            return
+        }
+        const interval = window.setInterval(() => {
+            setRateLimitRemaining((remaining) => Math.max(0, remaining - 1));
+        }, 1000);
+        return () => window.clearInterval(interval);
+    }, [rateLimitRemaining])
+
     // Initialize reCAPTCHA ONCE on mount - clean and simple
     React.useEffect(() => {
         recaptchaVerifierRef.current = new RecaptchaVerifier(identityAuth, "recaptcha-container", {
@@ -87,8 +106,52 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
         };
     }, []);
 
-    async function onSubmit(event: React.SyntheticEvent) {
+    const clearErrors = () => {
+        setFormError((current) => rateLimitRemaining > 0 ? current : null)
+        setFieldErrors({})
+    }
+
+    const setRateLimitFromResponse = (response: Response) => {
+        const seconds = parseRetryAfter(response.headers.get("Retry-After"))
+        if (seconds !== null) {
+            rateLimitWasActiveRef.current = seconds > 0
+            setRateLimitRemaining(seconds)
+        }
+    }
+
+    async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
         event.preventDefault()
+        if (submitLockRef.current || isLoading || rateLimitRemaining > 0) return
+
+        clearErrors()
+
+        const nextFieldErrors: { email?: string; password?: string; otp?: string } = {}
+        if (loginMethod === "email") {
+            if (!email.trim()) nextFieldErrors.email = "Enter your email address."
+            else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) nextFieldErrors.email = "Enter a valid email address."
+            if (emailMode === "password" && !password) nextFieldErrors.password = "Enter your password."
+            if (emailMode === "otp" && !isEmailOtpSent) {
+                if (Object.keys(nextFieldErrors).length) {
+                    setFieldErrors(nextFieldErrors)
+                    return
+                }
+                setFormError("Request a sign-in code before continuing.")
+                return
+            }
+            if (emailMode === "otp" && isEmailOtpSent && !/^\d{6}$/.test(emailOtp)) nextFieldErrors.otp = "Enter the 6-digit code."
+        } else {
+            if (!confirmationResult) {
+                setFormError("Request a verification code before continuing.")
+                return
+            }
+            if (!/^\d{6}$/.test(otp)) nextFieldErrors.otp = "Enter the 6-digit code sent to your phone."
+        }
+        if (Object.keys(nextFieldErrors).length) {
+            setFieldErrors(nextFieldErrors)
+            return
+        }
+
+        submitLockRef.current = true
         setIsLoading(true)
 
         try {
@@ -100,70 +163,68 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
                     delete body.password
                 }
 
-                const response = await fetch("/api/auth/login", {
+                const response = await fetchWithTimeout("/api/auth/login", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify(body),
                 })
 
-                const data = await response.json()
-
                 if (!response.ok) {
-                    toast.error(data.error || "Login failed")
-                    setIsLoading(false)
+                    const apiError = await readAuthApiErrorBody(response)
+                    if (response.status === 429 || apiError.code === "RATE_LIMITED") setRateLimitFromResponse(response)
+                    setFormError(getAuthErrorMessage(response.status, apiError.code))
                     return
                 }
 
-                console.log("Login successful", data)
+                const data: unknown = await response.json().catch(() => null)
+                const user = data && typeof data === "object" && "user" in data ? data.user : null
+                if (!user || typeof user !== "object" || !("role" in user) || typeof user.role !== "string") {
+                    setFormError("Something went wrong. Please try again later.")
+                    return
+                }
                 toast.success("Login successful")
-                
-                const finalRedirect = data.user?.role ? getDashboardRedirect(data.user.role) : redirectTo;
-                
+                const finalRedirect = getDashboardRedirect(user.role)
                 router.refresh()
                 router.push(finalRedirect)
             } else {
-                // Mobile/OTP Verification
-                if (!confirmationResult || !otp) {
-                    toast.error("Please request OTP first");
-                    setIsLoading(false);
-                    return;
+                const result = await confirmationResult!.confirm(otp)
+                const idToken = await result.user.getIdToken()
+                const response = await fetchWithTimeout("/api/auth/identity-mobile-otp", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ idToken, role }),
+                })
+                if (!response.ok) {
+                    const apiError = await readAuthApiErrorBody(response)
+                    if (response.status === 429 || apiError.code === "RATE_LIMITED") setRateLimitFromResponse(response)
+                    setFormError(getAuthErrorMessage(response.status, apiError.code))
+                    return
                 }
-
-                try {
-                    const result = await confirmationResult.confirm(otp);
-                    const user = result.user;
-                    const idToken = await user.getIdToken();
-
-                    const response = await fetch("/api/auth/identity-mobile-otp", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ idToken, role }),
-                    });
-
-                    const data = await response.json();
-
-                    if (!response.ok) {
-                        toast.error(data.error || "Verification failed");
-                        setIsLoading(false);
-                        return;
-                    }
-
-                    toast.success("Login successful");
-                    
-                    const finalRedirect = data.user?.role ? getDashboardRedirect(data.user.role) : redirectTo;
-                    
-                    router.refresh();
-                    router.push(finalRedirect);
-                } catch (error: any) {
-                    console.error("Verification Error:", error);
-                    toast.error(error.message || "Invalid OTP");
-                    setIsLoading(false);
+                const data: unknown = await response.json().catch(() => null)
+                const user = data && typeof data === "object" && "user" in data ? data.user : null
+                if (!user || typeof user !== "object" || !("role" in user) || typeof user.role !== "string") {
+                    setFormError("Something went wrong. Please try again later.")
+                    return
                 }
+                toast.success("Login successful")
+                const finalRedirect = getDashboardRedirect(user.role)
+                router.refresh()
+                router.push(finalRedirect)
             }
         } catch (error: unknown) {
-            const errorMessage = error instanceof Error ? error.message : "Authentication failed"
-            console.error("Login Error:", error);
-            toast.error(errorMessage);
+            if (error instanceof DOMException && error.name === "AbortError") {
+                setFormError("Request timed out. Please try again.")
+            } else if (error && typeof error === "object" && "code" in error && typeof error.code === "string" && error.code.startsWith("auth/")) {
+                setFormError(error.code === "auth/invalid-verification-code"
+                    ? "That verification code is incorrect. Please try again."
+                    : error.code === "auth/network-request-failed"
+                        ? "Unable to connect. Please check your internet connection."
+                        : "Unable to verify your code. Please try again.")
+            } else {
+                setFormError("Unable to connect. Please check your internet connection.")
+            }
+        } finally {
+            submitLockRef.current = false
             setIsLoading(false)
         }
     }
@@ -191,8 +252,12 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
             setMobileTimeLeft(30);
             toast.success("OTP sent to your mobile");
         } catch (error: any) {
-            console.error("SMS Error:", error);
-            toast.error(error.message || "Failed to send OTP");
+            const message = error?.code === "auth/network-request-failed"
+                ? "Unable to connect. Please check your internet connection."
+                : error?.code === "auth/too-many-requests"
+                    ? "Too many verification attempts. Please wait before requesting another code."
+                    : "Unable to send a verification code. Please try again.";
+            toast.error(message);
 
             // Clear verifier on error so next attempt gets a fresh one
             recaptchaVerifierRef.current?.clear();
@@ -207,16 +272,15 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
         setIsLoading(true)
 
         try {
-            const response = await fetch("/api/auth/otp", {
+            const response = await fetchWithTimeout("/api/auth/otp", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ email, role }),
             })
 
-            const data = await response.json()
-
             if (!response.ok) {
-                toast.error(data.error || "Failed to send OTP")
+                const apiError = await readAuthApiErrorBody(response)
+                toast.error(getAuthErrorMessage(response.status, apiError.code))
                 return
             }
 
@@ -224,8 +288,9 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
             setEmailTimeLeft(30) // Reset timer
             toast.success("OTP sent to your email")
         } catch (error) {
-            console.error(error)
-            toast.error("Something went wrong")
+            toast.error(error instanceof DOMException && error.name === "AbortError"
+                ? "Request timed out. Please try again."
+                : "Unable to connect. Please check your internet connection.")
         } finally {
             setIsLoading(false)
         }
@@ -237,7 +302,7 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
             <div className="grid grid-cols-2 gap-2 p-1 bg-muted/50 rounded-lg">
                 <button
                     type="button"
-                    onClick={() => { setLoginMethod("email"); setIsOtpSent(false); }}
+                    onClick={() => { setLoginMethod("email"); setIsOtpSent(false); clearErrors(); }}
                     className={cn(
                         "flex items-center justify-center gap-2 p-2 text-sm font-medium rounded-md transition-all",
                         loginMethod === "email"
@@ -250,7 +315,7 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
                 </button>
                 <button
                     type="button"
-                    onClick={() => { setLoginMethod("mobile"); setIsOtpSent(false); }}
+                    onClick={() => { setLoginMethod("mobile"); setIsOtpSent(false); clearErrors(); }}
                     className={cn(
                         "flex items-center justify-center gap-2 p-2 text-sm font-medium rounded-md transition-all",
                         loginMethod === "mobile"
@@ -264,8 +329,19 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
 
             </div>
 
-            <form onSubmit={onSubmit}>
+            <form onSubmit={onSubmit} noValidate>
                 <div className="grid gap-4">
+                    {formError && (
+                        <div role="alert" aria-live="assertive" className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-sm text-red-800 animate-in fade-in slide-in-from-top-1 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-200">
+                            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                            <div>
+                                <p>{formError}</p>
+                                {rateLimitRemaining > 0 && (
+                                    <p className="mt-1 font-medium">Try again in {formatRetryDuration(rateLimitRemaining)}.</p>
+                                )}
+                            </div>
+                        </div>
+                    )}
 
                     {loginMethod === "email" ? (
                         <>
@@ -276,6 +352,7 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
                                     onClick={() => {
                                         setEmailMode(emailMode === "password" ? "otp" : "password")
                                         setIsEmailOtpSent(false)
+                                        clearErrors()
                                     }}
                                     className="text-xs text-primary hover:text-primary/80 transition-colors flex items-center gap-1"
                                 >
@@ -305,8 +382,14 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
                                         autoCorrect="off"
                                         disabled={isLoading || (emailMode === "otp" && isEmailOtpSent)}
                                         value={email}
-                                        onChange={(e) => setEmail(e.target.value)}
-                                        required
+                                        className={fieldErrors.email ? "border-red-500 focus-visible:ring-red-500" : undefined}
+                                        aria-invalid={Boolean(fieldErrors.email)}
+                                        aria-describedby={fieldErrors.email ? "email-error" : undefined}
+                                        onChange={(e) => {
+                                            setEmail(e.target.value)
+                                            setFieldErrors((errors) => ({ ...errors, email: undefined }))
+                                            setFormError((current) => rateLimitRemaining > 0 ? current : null)
+                                        }}
                                     />
                                     {emailMode === "otp" && !isEmailOtpSent && (
                                         <Button
@@ -319,6 +402,7 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
                                         </Button>
                                     )}
                                 </div>
+                                {fieldErrors.email && <p id="email-error" className="text-sm text-red-600 dark:text-red-400">{fieldErrors.email}</p>}
                             </div>
 
                             {emailMode === "password" ? (
@@ -341,8 +425,14 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
                                             autoComplete="current-password"
                                             disabled={isLoading}
                                             value={password}
-                                            onChange={(e) => setPassword(e.target.value)}
-                                            required
+                                            className={fieldErrors.password ? "border-red-500 focus-visible:ring-red-500" : undefined}
+                                            aria-invalid={Boolean(fieldErrors.password)}
+                                            aria-describedby={fieldErrors.password ? "password-error" : undefined}
+                                            onChange={(e) => {
+                                                setPassword(e.target.value)
+                                                setFieldErrors((errors) => ({ ...errors, password: undefined }))
+                                                setFormError((current) => rateLimitRemaining > 0 ? current : null)
+                                            }}
                                         />
                                         <button
                                             type="button"
@@ -352,6 +442,7 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
                                             {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                                         </button>
                                     </div>
+                                    {fieldErrors.password && <p id="password-error" className="text-sm text-red-600 dark:text-red-400">{fieldErrors.password}</p>}
                                     <div className="flex justify-end mt-1">
                                         <button
                                             type="button"
@@ -382,12 +473,17 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
                                             maxLength={6}
                                             disabled={isLoading}
                                             value={emailOtp}
+                                            className={fieldErrors.otp ? "border-red-500 focus-visible:ring-red-500" : undefined}
+                                            aria-invalid={Boolean(fieldErrors.otp)}
+                                            aria-describedby={fieldErrors.otp ? "email-otp-error" : undefined}
                                             onChange={(e) => {
                                                 const val = e.target.value.replace(/\D/g, '').slice(0, 6);
                                                 setEmailOtp(val);
+                                                setFieldErrors((errors) => ({ ...errors, otp: undefined }));
+                                                setFormError((current) => rateLimitRemaining > 0 ? current : null)
                                             }}
-                                            required
                                         />
+                                        {fieldErrors.otp && <p id="email-otp-error" className="text-sm text-red-600 dark:text-red-400">{fieldErrors.otp}</p>}
                                         <div className="flex justify-end mt-1">
                                             <button
                                                 type="button"
@@ -427,8 +523,9 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
                                             onChange={(e) => {
                                                 const val = e.target.value.replace(/\D/g, '').slice(0, 10);
                                                 setMobile(val);
+                                                setFieldErrors((errors) => ({ ...errors, otp: undefined }));
+                                                setFormError((current) => rateLimitRemaining > 0 ? current : null)
                                             }}
-                                            required
                                         />
                                     </div>
                                     {!isOtpSent && (
@@ -468,12 +565,17 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
                                         maxLength={6}
                                         disabled={isLoading}
                                         value={otp}
+                                        className={fieldErrors.otp ? "border-red-500 focus-visible:ring-red-500" : undefined}
+                                        aria-invalid={Boolean(fieldErrors.otp)}
+                                        aria-describedby={fieldErrors.otp ? "mobile-otp-error" : undefined}
                                         onChange={(e) => {
                                             const val = e.target.value.replace(/\D/g, '').slice(0, 6);
                                             setOtp(val);
+                                            setFieldErrors((errors) => ({ ...errors, otp: undefined }));
+                                            setFormError((current) => rateLimitRemaining > 0 ? current : null)
                                         }}
-                                        required
                                     />
+                                    {fieldErrors.otp && <p id="mobile-otp-error" className="text-sm text-red-600 dark:text-red-400">{fieldErrors.otp}</p>}
                                     <div className="flex justify-end mt-1">
                                         <button
                                             type="button"
@@ -494,13 +596,15 @@ export function LoginForm({ className, redirectTo = "/doctor-panel", role = "doc
                         </>
                     )}
 
-                    <Button disabled={isLoading} className="w-full mt-2">
+                    <Button disabled={isLoading || rateLimitRemaining > 0} className="w-full mt-2">
                         {isLoading && (
                             <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                         )}
-                        {loginMethod === "email"
-                            ? (emailMode === "otp" ? "Verify & Sign In" : "Sign In")
-                            : "Verify & Sign In"}
+                        {isLoading
+                            ? (loginMethod === "email" && emailMode === "password" ? "Signing in…" : "Verifying…")
+                            : loginMethod === "email"
+                                ? (emailMode === "otp" ? "Verify & Sign In" : "Sign In")
+                                : "Verify & Sign In"}
                     </Button>
                 </div>
             </form>
