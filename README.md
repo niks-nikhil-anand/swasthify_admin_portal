@@ -1,6 +1,6 @@
 # Swasthify
 
-Swasthify is a healthcare marketplace and operations platform serving patients, doctors, diagnostic labs, and administrators. Patients can find providers and services, book appointments or tests, pay online, and manage health information. Providers and administrators use dedicated portals to manage listings and platform operations.
+Swasthify is a healthcare marketplace and operations platform serving patients, doctors, diagnostic labs, and administrators. Patients can find providers and services, book use dedicated portals to manage listings and platform operations.
 
 ## Product areas
 
