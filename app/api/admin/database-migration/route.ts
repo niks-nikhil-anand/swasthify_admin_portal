@@ -215,15 +215,25 @@ export async function POST(request: NextRequest) {
     for (const name of order) {
       activeTable = name;
       phase = "copying table rows";
-      const columns = tableByName.get(name)!.columns.map((column) => column.name);
+      const tableColumns = tableByName.get(name)!.columns;
+      const columns = tableColumns.map((column) => column.name);
       const quotedColumns = columns.map(quoteIdentifier).join(", ");
+      // Keep JSON/JSONB as serialized JSON text. The pg driver parses JSON
+      // scalar strings into JS strings; reinserting those raw strings would
+      // make PostgreSQL parse e.g. `hello` instead of the valid JSON `"hello"`.
+      const selectedColumns = tableColumns.map((column) => {
+        const identifier = quoteIdentifier(column.name);
+        return column.type === "json" || column.type === "jsonb"
+          ? `${identifier}::text AS ${identifier}`
+          : identifier;
+      }).join(", ");
       const batchSize = Math.max(1, Math.floor(50000 / columns.length));
       let offset = 0;
       let copied = 0;
 
       while (true) {
         const rows = await source.query(
-          `SELECT ${quotedColumns} FROM ${tableSql(name)} ORDER BY ctid LIMIT $1 OFFSET $2`,
+          `SELECT ${selectedColumns} FROM ${tableSql(name)} ORDER BY ctid LIMIT $1 OFFSET $2`,
           [batchSize, offset],
         );
         if (!rows.rows.length) break;
