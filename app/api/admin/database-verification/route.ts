@@ -7,6 +7,9 @@ export const maxDuration = 300;
 
 type Column = { name: string; type: string };
 type TableInfo = { name: string; columns: Column[] };
+type SchemaDifference =
+  | { table: string; missingIn: "source" | "destination" }
+  | { table: string; columnsDiffer: true };
 
 const quoteIdentifier = (value: string) => `"${value.replaceAll('"', '""')}"`;
 const tableSql = (table: string) => `public.${quoteIdentifier(table)}`;
@@ -95,7 +98,7 @@ export async function GET(request: NextRequest) {
     const sourceByName = new Map(sourceTables.map((table) => [table.name, table]));
     const targetByName = new Map(targetTables.map((table) => [table.name, table]));
     const tableNames = [...new Set([...sourceByName.keys(), ...targetByName.keys()])].sort();
-    const schemaDifferences = tableNames.flatMap((name) => {
+    const schemaDifferences: SchemaDifference[] = tableNames.flatMap((name): SchemaDifference[] => {
       const sourceTable = sourceByName.get(name);
       const targetTable = targetByName.get(name);
       if (!sourceTable || !targetTable) {
