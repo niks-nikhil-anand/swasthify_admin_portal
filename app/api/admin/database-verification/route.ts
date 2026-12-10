@@ -5,11 +5,14 @@ import { Client } from "pg";
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
 
-type Column = { name: string; type: string };
+type Column = { name: string; type: string; nullable: string; default: string | null };
 type TableInfo = { name: string; columns: Column[] };
-type SchemaDifference =
-  | { table: string; missingIn: "source" | "destination" }
-  | { table: string; columnsDiffer: true };
+type SchemaDifference = {
+  table: string;
+  missingInSource?: string[];
+  missingInDestination?: string[];
+  changedColumns?: string[];
+};
 
 const quoteIdentifier = (value: string) => `"${value.replaceAll('"', '""')}"`;
 const tableSql = (table: string) => `public.${quoteIdentifier(table)}`;
@@ -28,9 +31,12 @@ async function getTables(client: Client): Promise<TableInfo[]> {
     column_name: string;
     data_type: string;
     udt_name: string;
+    is_nullable: string;
+    column_default: string | null;
     ordinal_position: number;
   }>(`
-    SELECT c.table_name, c.column_name, c.data_type, c.udt_name, c.ordinal_position
+    SELECT c.table_name, c.column_name, c.data_type, c.udt_name,
+           c.is_nullable, c.column_default, c.ordinal_position
     FROM information_schema.columns c
     JOIN information_schema.tables t
       ON t.table_schema = c.table_schema AND t.table_name = c.table_name
@@ -45,15 +51,23 @@ async function getTables(client: Client): Promise<TableInfo[]> {
     columns.push({
       name: row.column_name,
       type: row.data_type === "USER-DEFINED" ? row.udt_name : row.data_type,
+      nullable: row.is_nullable,
+      default: row.column_default,
     });
     tables.set(row.table_name, columns);
   }
   return [...tables].map(([name, columns]) => ({ name, columns }));
 }
 
-async function fingerprint(client: Client, table: string) {
+async function fingerprint(client: Client, table: string, columns: Column[]) {
+  const values: unknown[] = [];
+  const pairs = columns.map((column, index) => {
+    values.push(column.name);
+    return `$${index + 1}::text, t.${quoteIdentifier(column.name)}`;
+  });
   const result = await client.query<{ data: string }>(
-    `SELECT to_jsonb(t)::text AS data FROM ${tableSql(table)} AS t`,
+    `SELECT jsonb_build_object(${pairs.join(", ")})::text AS data FROM ${tableSql(table)} AS t`,
+    values,
   );
   const rowHashes = result.rows.map(({ data }) =>
     createHash("sha256").update(data).digest("hex"),
@@ -102,11 +116,35 @@ export async function GET(request: NextRequest) {
       const sourceTable = sourceByName.get(name);
       const targetTable = targetByName.get(name);
       if (!sourceTable || !targetTable) {
-        return [{ table: name, missingIn: sourceTable ? "destination" : "source" }];
+        return sourceTable
+          ? [{ table: name, missingInDestination: sourceTable.columns.map(({ name: column }) => column) }]
+          : [{ table: name, missingInSource: targetTable!.columns.map(({ name: column }) => column) }];
       }
-      const sourceShape = JSON.stringify(sourceTable.columns);
-      const targetShape = JSON.stringify(targetTable.columns);
-      return sourceShape === targetShape ? [] : [{ table: name, columnsDiffer: true }];
+
+      const sourceColumns = new Map(sourceTable.columns.map((column) => [column.name, column]));
+      const targetColumns = new Map(targetTable.columns.map((column) => [column.name, column]));
+      const missingInSource = [...targetColumns]
+        .filter(([column, definition]) =>
+          !sourceColumns.has(column) && definition.nullable !== "YES" && definition.default === null,
+        )
+        .map(([column]) => column);
+      const missingInDestination = [...sourceColumns.keys()].filter((column) => !targetColumns.has(column));
+      const changedColumns = [...sourceColumns].flatMap(([column, sourceDefinition]) => {
+        const targetDefinition = targetColumns.get(column);
+        return targetDefinition && (
+          sourceDefinition.type !== targetDefinition.type ||
+          (sourceDefinition.nullable === "YES" && targetDefinition.nullable === "NO")
+        ) ? [column] : [];
+      });
+
+      return missingInSource.length || missingInDestination.length || changedColumns.length
+        ? [{
+            table: name,
+            ...(missingInSource.length ? { missingInSource } : {}),
+            ...(missingInDestination.length ? { missingInDestination } : {}),
+            ...(changedColumns.length ? { changedColumns } : {}),
+          }]
+        : [];
     });
 
     if (schemaDifferences.length) {
@@ -118,9 +156,10 @@ export async function GET(request: NextRequest) {
 
     const tables = [];
     for (const name of tableNames) {
+      const sourceColumns = sourceByName.get(name)!.columns;
       const [sourceFingerprint, targetFingerprint] = await Promise.all([
-        fingerprint(source, name),
-        fingerprint(target, name),
+        fingerprint(source, name, sourceColumns),
+        fingerprint(target, name, sourceColumns),
       ]);
       tables.push({
         table: name,
