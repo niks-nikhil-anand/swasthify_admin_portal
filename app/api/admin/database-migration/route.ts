@@ -5,7 +5,7 @@ import { Client } from "pg";
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
 
-type Column = { name: string; type: string; nullable: string };
+type Column = { name: string; type: string; nullable: string; default: string | null };
 type TableInfo = { name: string; columns: Column[] };
 
 const quoteIdentifier = (value: string) => `"${value.replaceAll('"', '""')}"`;
@@ -26,10 +26,11 @@ async function getTables(client: Client): Promise<TableInfo[]> {
     data_type: string;
     udt_name: string;
     is_nullable: string;
+    column_default: string | null;
     ordinal_position: number;
   }>(`
     SELECT c.table_name, c.column_name, c.data_type, c.udt_name,
-           c.is_nullable, c.ordinal_position
+           c.is_nullable, c.column_default, c.ordinal_position
     FROM information_schema.columns c
     JOIN information_schema.tables t
       ON t.table_schema = c.table_schema AND t.table_name = c.table_name
@@ -45,6 +46,7 @@ async function getTables(client: Client): Promise<TableInfo[]> {
       name: row.column_name,
       type: row.data_type === "USER-DEFINED" ? row.udt_name : row.data_type,
       nullable: row.is_nullable,
+      default: row.column_default,
     });
     tables.set(row.table_name, columns);
   }
@@ -91,19 +93,55 @@ async function getCopyOrder(client: Client, tableNames: Set<string>) {
 function schemaDifference(source: TableInfo[], target: TableInfo[]) {
   const sourceByName = new Map(source.map((table) => [table.name, table]));
   const targetByName = new Map(target.map((table) => [table.name, table]));
-  const differences: string[] = [];
+  const differences: Array<{
+    table: string;
+    missingInSource?: string[];
+    missingInTarget?: string[];
+    changedColumns?: Array<{ column: string; source: Column; target: Column }>;
+  }> = [];
 
   for (const name of new Set([...sourceByName.keys(), ...targetByName.keys()])) {
     const sourceTable = sourceByName.get(name);
     const targetTable = targetByName.get(name);
-    if (!sourceTable || !targetTable) {
-      differences.push(name);
+    if (!sourceTable) {
+      differences.push({ table: name, missingInSource: targetTable!.columns.map(({ name: column }) => column) });
       continue;
     }
-    const normalize = (columns: Column[]) =>
-      columns.map((column) => `${column.name}:${column.type}:${column.nullable}`).join("|");
-    if (normalize(sourceTable.columns) !== normalize(targetTable.columns)) {
-      differences.push(name);
+    if (!targetTable) {
+      differences.push({ table: name, missingInTarget: sourceTable.columns.map(({ name: column }) => column) });
+      continue;
+    }
+
+    const sourceColumns = new Map(sourceTable.columns.map((column) => [column.name, column]));
+    const targetColumns = new Map(targetTable.columns.map((column) => [column.name, column]));
+    // New nullable/defaulted destination columns are safe: PostgreSQL fills
+    // them when the source has no corresponding column. Required new columns
+    // and source-only columns would prevent a lossless copy, so report those.
+    const missingInSource = [...targetColumns]
+      .filter(([column, definition]) =>
+        !sourceColumns.has(column) && definition.nullable !== "YES" && definition.default === null,
+      )
+      .map(([column]) => column);
+    const missingInTarget = [...sourceColumns.keys()].filter((column) => !targetColumns.has(column));
+    const changedColumns: Array<{ column: string; source: Column; target: Column }> = [];
+
+    for (const [column, sourceDefinition] of sourceColumns) {
+      const targetDefinition = targetColumns.get(column);
+      if (targetDefinition && (
+        sourceDefinition.type !== targetDefinition.type ||
+        (sourceDefinition.nullable === "YES" && targetDefinition.nullable === "NO")
+      )) {
+        changedColumns.push({ column, source: sourceDefinition, target: targetDefinition });
+      }
+    }
+
+    if (missingInSource.length || missingInTarget.length || changedColumns.length) {
+      differences.push({
+        table: name,
+        ...(missingInSource.length ? { missingInSource } : {}),
+        ...(missingInTarget.length ? { missingInTarget } : {}),
+        ...(changedColumns.length ? { changedColumns } : {}),
+      });
     }
   }
   return differences;
@@ -146,7 +184,7 @@ export async function POST(request: NextRequest) {
       await target.query("ROLLBACK");
       targetTransactionOpen = false;
       return NextResponse.json(
-        { error: "Source and destination schemas differ", tables: differences },
+        { error: "Source and destination schemas differ", differences },
         { status: 409 },
       );
     }
