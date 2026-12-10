@@ -41,7 +41,7 @@ unset MIGRATION_SECRET
 
 The endpoint copies every public base table except Prisma's `_prisma_migrations` bookkeeping table, in foreign-key order. It validates that source columns exist in the destination with compatible types, permits additional nullable/defaulted destination columns, and checks that destination tables are empty. The target inserts are transactional: an error rolls them back when possible. A successful response contains table names and row counts only.
 
-If it returns a schema mismatch, stop. Do not change production `DATABASE_URL`; inspect the reported column differences, reconcile the destination schema without dropping source-only fields, and redeploy. If it returns an error or times out, do not assume the migration completed; check destination table counts before retrying. A partial commit should not occur because all target inserts run in one transaction, but verify this before any rerun.
+If it returns a schema mismatch, stop. Do not change production `DATABASE_URL`; inspect the reported column differences, reconcile the destination schema without dropping source-only fields, and redeploy. If it returns an error or times out, do not assume the migration completed; check destination table counts before retrying. A partial commit should not occur because all target inserts run in one transaction, but verify this before any rerun. Error responses include a phase and PostgreSQL error code/constraint metadata, but never row values or connection details; share only that sanitized JSON if help is needed.
 
 ## Verify, then cut over
 

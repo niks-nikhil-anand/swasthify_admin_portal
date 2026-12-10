@@ -169,14 +169,19 @@ export async function POST(request: NextRequest) {
   const target = new Client({ connectionString: targetUrl, connectionTimeoutMillis: 15000 });
   let targetTransactionOpen = false;
   let sourceTransactionOpen = false;
+  let phase = "connecting";
+  let activeTable: string | undefined;
 
   try {
     await Promise.all([source.connect(), target.connect()]);
+    phase = "starting source snapshot";
     await source.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     sourceTransactionOpen = true;
+    phase = "starting destination transaction";
     await target.query("BEGIN");
     targetTransactionOpen = true;
 
+    phase = "reading schemas";
     const sourceTables = await getTables(source);
     const targetTables = await getTables(target);
     const differences = schemaDifference(sourceTables, targetTables);
@@ -190,6 +195,7 @@ export async function POST(request: NextRequest) {
     }
 
     for (const table of targetTables) {
+      phase = "checking destination is empty";
       const existing = await target.query(`SELECT 1 FROM ${tableSql(table.name)} LIMIT 1`);
       if (existing.rowCount) {
         await target.query("ROLLBACK");
@@ -201,11 +207,14 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    phase = "ordering tables";
     const order = await getCopyOrder(source, new Set(sourceTables.map((table) => table.name)));
     const tableByName = new Map(sourceTables.map((table) => [table.name, table]));
     const rowCounts: Record<string, number> = {};
 
     for (const name of order) {
+      activeTable = name;
+      phase = "copying table rows";
       const columns = tableByName.get(name)!.columns.map((column) => column.name);
       const quotedColumns = columns.map(quoteIdentifier).join(", ");
       const batchSize = Math.max(1, Math.floor(50000 / columns.length));
@@ -238,16 +247,33 @@ export async function POST(request: NextRequest) {
       rowCounts[name] = copied;
     }
 
+    phase = "committing destination";
     await target.query("COMMIT");
     targetTransactionOpen = false;
+    phase = "closing source snapshot";
     await source.query("COMMIT");
     sourceTransactionOpen = false;
+    phase = "complete";
     return NextResponse.json({ success: true, tablesCopied: order.length, rowCounts });
-  } catch {
+  } catch (error) {
     if (targetTransactionOpen) await target.query("ROLLBACK").catch(() => undefined);
     if (sourceTransactionOpen) await source.query("ROLLBACK").catch(() => undefined);
+    const databaseError = error && typeof error === "object" ? error as {
+      code?: string;
+      table?: string;
+      column?: string;
+      constraint?: string;
+    } : {};
     return NextResponse.json(
-      { error: "Migration failed; destination transaction was rolled back when possible" },
+      {
+        error: "Migration failed; destination transaction was rolled back when possible",
+        phase,
+        ...(activeTable ? { table: activeTable } : {}),
+        ...(databaseError.code ? { databaseCode: databaseError.code } : {}),
+        ...(databaseError.table ? { databaseTable: databaseError.table } : {}),
+        ...(databaseError.column ? { databaseColumn: databaseError.column } : {}),
+        ...(databaseError.constraint ? { constraint: databaseError.constraint } : {}),
+      },
       { status: 500 },
     );
   } finally {
